@@ -51,6 +51,17 @@ from pace_transport import Packetizer  # noqa: E402
 
 RATE = 781250                    # stream bytes per second (6.25 Mbit/s, the core's replay rate)
 EPOCH = date(1858, 11, 17)
+STREAM_QUALITIES = ('Best available', 'Balanced', 'Lowest bandwidth')
+
+
+def preferred_versions(ranked, quality):
+    """Order already-ranked versions by the chosen starting point and fallbacks."""
+    if quality == 'Lowest bandwidth':
+        return list(reversed(ranked))
+    if quality == 'Balanced':
+        middle = len(ranked) // 2
+        return ranked[middle:] + ranked[:middle][::-1]
+    return ranked
 
 
 def bundled(name):
@@ -129,6 +140,8 @@ def load_settings(log=print):
         if key in s and not isinstance(s[key], str):
             log(f'Ignoring invalid {key} setting')
             del s[key]
+    if s.get('stream_quality') not in STREAM_QUALITIES:
+        s['stream_quality'] = STREAM_QUALITIES[0]
     for key, default, maximum in (('port', 8250, 65535), ('days', 7, 8)):
         try:
             value = int(s.get(key, default))
@@ -251,13 +264,16 @@ class Media:
 
     def plex_parts(self, rating_key):
         meta = self.plex_metadata(rating_key)
-        parts = [m['Part'][0] for m in meta.get('Media', []) if m.get('Part')]
+        versions = [m for m in meta.get('Media', []) if m.get('Part')]
+        versions.sort(key=lambda m: (int(m.get('width') or 0) * int(m.get('height') or 0),
+                                     int(m.get('bitrate') or 0)), reverse=True)
+        parts = [m['Part'][0] for m in versions]
         usable = [p for p in parts if p.get('key', '').startswith('/library/parts/')
                   and all(p.get(s) not in (False, 0, '0', 'false') for s in ('exists', 'accessible'))]
         if not usable:
             raise ValueError('Plex reports the source file is missing or inaccessible on the server' if parts else
                              'Plex item has no playable media')
-        return usable
+        return preferred_versions(usable, self.s.get('stream_quality'))
 
     def plex_part(self, rating_key):
         return self.plex_url(self.plex_parts(rating_key)[0]['key'])
@@ -365,7 +381,7 @@ class Media:
                 url = self.plex_url(part['key'])
                 key = source + '|' + part['key']
                 try:
-                    return {**self.probe_file(source, key, url), 'input': url}
+                    return {**self.probe_file(source, key, url), 'input': url, 'geometry_key': key}
                 except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
                     error = exc
             raise error

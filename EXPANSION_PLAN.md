@@ -151,6 +151,16 @@ old pages. Ordinary active-picture screenshots cannot prove VBI correctness.
 
 ## 2. OpenTV applications / Red Button / Sky Active
 
+On 13 December the V080B board displayed the native “There are no interactive
+services available” screen on F4 and returned to TV on F5. The playout bouquet
+in `tools/pace_channels.py` advertises Guide and music linkages. The U202
+flash has separate `INTERACTIVE_SVC` and `DATA_CAROUSEL_SVC` strings at
+offsets 0xAF021 and 0xAF03F. The background loader also has diagnostics for
+directory CRC, producer ID, application ID and directory signature checks
+between 0x28D48 and 0x28F3C. These give specific places to trace receipt
+of a compatible application directory. A launchable service still needs a
+matching directory and module fixture.
+
 **First milestone:** load a minimal application through the real firmware's
 download path, show a line of text, accept a coloured key, and exit to TV.
 

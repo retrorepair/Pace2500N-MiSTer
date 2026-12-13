@@ -84,6 +84,7 @@ class Ring:
         self.session = int(time.time()) & 0xffffffff   # unique across relay restarts
         self.written = 0
         self.av_flags = 0
+        self.progress = None
         os.pwrite(self.fd, bytes(512), 512)              # no stale status
         self.header()
 
@@ -100,6 +101,7 @@ class Ring:
     def new_session(self):
         self.session = (self.session + 1) & 0xffffffff
         self.written = 0
+        self.progress = None
         self.header()
 
     def status(self):
@@ -113,6 +115,17 @@ class Ring:
     def space(self, st):
         core = st['read_pos'] if st and st['session'] == self.session else 0
         return self.ring - ((self.written - core) & 0xffffffff)
+
+    def stalled(self, st, now):
+        # Only restart an acknowledged, active session with a full ring.
+        # An empty ring while the host starts an encoder is a different case.
+        if not st or st['session'] != self.session or self.space(st) >= CHUNK:
+            self.progress = None
+        elif self.progress is None or self.progress[0] != st['played']:
+            self.progress = (st['played'], now)
+        elif now - self.progress[1] >= 8:
+            return True
+        return False
 
     def put(self, chunk):
         off = self.written % self.ring
@@ -276,8 +289,10 @@ def step(ring, guest, server, up, tuned, want, want_since, last_seq, alive_at, r
         while len(up.pending) >= CHUNK and ring.space(st) >= CHUNK:
             ring.put(bytes(up.pending[:CHUNK]))
             del up.pending[:CHUNK]
-        if up.eof and len(up.pending) < CHUNK:
-            log('playout stream ended; requesting again')
+        stalled = ring.stalled(st, now)
+        if stalled or (up.eof and len(up.pending) < CHUNK):
+            log('full ring stopped advancing; reacquiring current channel' if stalled else
+                'playout stream ended; requesting again')
             up.close()
             up = None
             ring.set_av(epg, False)

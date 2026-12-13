@@ -21,7 +21,7 @@ sys.path.insert(0, str(HERE))
 import pace_channels as pc  # noqa: E402
 import pace_playout  # noqa: E402
 
-APP = 'Pace Channel Builder 0.8.0B'
+APP = 'Pace Channel Builder 0.8.1'
 STYLES = {'bbc': 'BBC style - continuity, no adverts', 'itv': 'ITV style - terrestrial advert breaks',
           'sky': 'Sky style - satellite advert breaks'}
 # Guide genre pages (TV Guide 2-8). Automatic: Plex films make a movie channel, otherwise the
@@ -1142,9 +1142,13 @@ class App(tk.Tk):
         self.v_subtitle_delay = tk.StringVar(value=str(self.settings.get('subtitle_delay', .7)))
         ttk.Label(f, text='Subtitle delay (seconds)').grid(row=16, column=0, sticky='w')
         ttk.Entry(f, textvariable=self.v_subtitle_delay, width=10).grid(row=16, column=1, sticky='w')
-        ttk.Button(f, text='Save settings', command=self.save_settings).grid(row=17, column=1, sticky='w', pady=10)
+        self.v_quality = tk.StringVar(value=self.settings.get('stream_quality', pc.STREAM_QUALITIES[0]))
+        ttk.Label(f, text='TV stream quality (IPTV and Plex)').grid(row=17, column=0, sticky='w')
+        ttk.Combobox(f, textvariable=self.v_quality, values=pc.STREAM_QUALITIES,
+                     state='readonly', width=20).grid(row=17, column=1, sticky='w')
+        ttk.Button(f, text='Save settings', command=self.save_settings).grid(row=18, column=1, sticky='w', pady=10)
         ttk.Label(f, text=f'Settings are stored in {pc.settings_path()}.',
-                  foreground='#555').grid(row=18, column=0, columnspan=3, sticky='w')
+                  foreground='#555').grid(row=19, column=0, columnspan=3, sticky='w')
         self.show_plex_state()
 
     def browse(self, var, kind):
@@ -1205,6 +1209,7 @@ class App(tk.Tk):
         settings = {**self.settings, **{k: v.get().strip() for k, v in self.v_paths.items()}}
         settings.update(plex_url=self.v_plex_url.get().strip().rstrip('/'), autostart=bool(self.v_autostart.get()))
         settings.update({key: bool(var.get()) for key, var in self.v_text_options.items()})
+        settings['stream_quality'] = self.v_quality.get()
         try:
             settings['port'], settings['days'] = int(settings['port']), int(settings['days'])
             settings['subtitle_delay'] = float(self.v_subtitle_delay.get())

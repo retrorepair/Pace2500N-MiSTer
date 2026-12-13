@@ -15,12 +15,24 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 from pace_playout import NULL, Session, Weaver, live_input, live_video_filter, pid_of
+from pace_channels import Media
 
 FFMPEG = shutil.which('ffmpeg')
 FFPROBE = shutil.which('ffprobe')
 
 
 class Renditions(unittest.TestCase):
+    def test_global_quality_ranks_playable_plex_versions(self):
+        versions = [dict(width=w, height=h, bitrate=b, Part=[dict(key='/library/parts/' + name)])
+                    for w, h, b, name in [(640, 480, 800, 'sd'), (1920, 1080, 2000, 'hd'),
+                                          (1920, 1080, 9000, 'original'), (3840, 2160, 16000, 'missing')]]
+        versions[-1]['Part'][0]['accessible'] = False
+        m = Media.__new__(Media)
+        m.plex_metadata = lambda _: {'Media': versions}
+        for quality, first in [('Best available', 'original'), ('Balanced', 'hd'), ('Lowest bandwidth', 'sd')]:
+            m.s = {'stream_quality': quality}
+            self.assertEqual(m.plex_parts('10')[0]['key'], '/library/parts/' + first)
+
     def test_bitrate_ranking_and_related_audio_when_resolution_is_missing(self):
         master = '#EXTM3U\n' + ''.join(
             f'#EXT-X-STREAM-INF:BANDWIDTH={rate},AUDIO="english"\n{rate}.m3u8\n'
@@ -29,6 +41,7 @@ class Renditions(unittest.TestCase):
             for retry, program in [(0, 1), (1, 0), (2, 2), (3, 1)]:
                 cmd = live_input('https://example.test/live.m3u8', retry, lambda _: None)
                 self.assertEqual(cmd[-4:], ['-map', f'0:p:{program}:v:0', '-map', f'0:p:{program}:a:0'])
+            self.assertEqual(live_input('https://example.test/live.m3u8', 0, print, 'Lowest bandwidth')[-1], '0:p:2:a:0')
         with patch('pace_playout.get_playlist', side_effect=OSError):
             self.assertEqual(live_input('https://example.test/media.m3u8', 0, print)[-1], '0:a:0')
 
@@ -78,8 +91,20 @@ class LiveMedia(unittest.TestCase):
             self.assertEqual(len(frames), 250 * 16 * 12)
             self.assertLess(pixel(1, 0, 6), 8)
             self.assertGreater(pixel(5, 0, 0), 245)
-            self.assertTrue(60 < pixel(8, 0, 6) < 100)
-            self.assertEqual(pixel(8, 8, 0) < 8, letterbox)
+            self.assertTrue(60 < pixel(9, 0, 6) < 100)
+            self.assertEqual(pixel(9, 8, 0) < 8, letterbox)
+
+    def test_zoom_holds_through_dark_shots_and_one_sided_logos(self):
+        from pace_geometry import live_pillarbox_mask
+        src = ("color=white:s=320x180:r=25:d=17,drawbox=x=0:w=40:h=ih:c=black:t=fill,"
+               "drawbox=x=280:w=40:h=ih:c=black:t=fill,"
+               "drawbox=w=iw:h=ih:c=black:t=fill:enable='between(t,5,11)',"
+               "drawbox=x=0:w=40:h=ih:c=white:t=fill:enable='gte(t,7)',"
+               "drawbox=x=280:w=40:h=ih:c=white:t=fill:enable='gte(t,12)'")
+        mask = self.ffmpeg('-f', 'lavfi', '-i', src, '-vf', live_pillarbox_mask() + ',scale=1:1:flags=neighbor',
+                           '-fps_mode', 'passthrough', '-f', 'rawvideo', '-pix_fmt', 'gray', '-')
+        self.assertEqual(set(mask[20:70]), {255})
+        self.assertEqual(mask[-1], 0)
 
     def test_mask_rejects_other_framings_and_accepts_anamorphic_pal(self):
         from pace_geometry import live_pillarbox_mask

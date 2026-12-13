@@ -68,8 +68,8 @@ Earlier captures from v0.7.7-rc2 show the existing Guide and playout features:
 | Reminders | working from the Guide grids, the genre pages and the channel banner: Select on a future programme adds it to the Personal Planner, overlaps get the box's own Reminder Clash screen, bookings survive changing channel, and at the start time the box shows "This programme is about to start" with Select to switch channel. Kept over a MiSTer power cycle from core V078 (EEPROM save file), being tested |
 | Widescreen pictures on a 4:3 TV | MiSTer OSD option **Widescreen on 4:3** letterboxes 16:9 and wider (v0.7.6) |
 | 4:3 programmes inside 16:9 files | **0.8.0B app:** background analysis detects sustained side bars and caches a crop; applies to scheduled files/Plex |
-| 4:3 programmes on IPTV | **Channel Builder development version:** sustained centred side bars trigger a 4:3 zoom during playback. When a widescreen advert or programme returns, the normal OSD framing resumes. Works with V080B. |
-| HLS picture quality and ad breaks | The development version chooses the highest advertised resolution, using bitrate to rank feeds without dimensions, and selects audio from the same HLS programme. It follows video PID changes across ad breaks. Output to the box remains 720×576i. |
+| 4:3 programmes on IPTV | Channel Builder 0.8.1 fills the screen after four seconds of confirmed side bars. It keeps the zoom through dark shots and releases it after three seconds of visible picture in both former bars. The existing Settings checkbox controls this on IPTV and files. |
+| IPTV and Plex quality | In Channel Builder 0.8.1, open **Settings → TV stream quality (IPTV and Plex)**. **Best available** is the default. It selects the highest-ranked accessible source and enables a higher-quality MPEG-2 encode. **Balanced** and **Lowest bandwidth** prefer the middle and lowest available versions. All three output 720×576i. |
 | Sound recovering after a damaged MP2 frame | about 50-75 ms instead of silence for the rest of the stream (v0.7.7, verified in simulation) |
 | TV sound in the EPG | muted while the firmware tunes to the Guide transponder |
 | Plex library as a programme source (single titles or whole libraries) | working (Sky Movies from Plex, v0.7.0) |
@@ -83,8 +83,10 @@ Earlier captures from v0.7.7-rc2 show the existing Guide and playout features:
 The development server sends one 24 ms MP2 frame per audio PES and checks that each TV
 audio frame arrived in full before sending it to the box. This covers interrupted encodes
 and programme cuts. Occasional audible stutter and loud garbling still need listening
-tests. A live Pluto feed can still freeze after continuity, and programme zoom can
-change during dark shots. The existing V080B release download predates these PC-side changes.
+tests. When a live Pluto picture stopped while audio continued, the server detected
+five seconds without a video PES start, and the relay reopened the same channel.
+Programme video returned on the MiSTer. Reacquisition can interrupt playback.
+The existing V080B release download predates the 0.8.1 server and relay.
 
 ## How it fits together
 

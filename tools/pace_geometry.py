@@ -20,26 +20,30 @@ def live_pillarbox_mask():
         return (f'((psum({x1},{y1})-psum({x0},{y1})-psum({x1},{y0})+psum({x0},{y0}))'
                 f'/((({x1})-({x0}))*(({y1})-({y0}))))')
 
-    # Require two dark bars, with visible picture immediately inside both
-    # edges and at the top and bottom. This rejects fades and windowboxing.
+    # A dark central shot says nothing about whether the side bars have gone.
+    # Release a known crop only when picture has appeared in BOTH former bars.
+    left_bar = mean("0", "4", left+"-2", "H-5")
+    right_bar = mean(right+"+1", "4", "W-1", "H-5")
     checks = [
         'gte(W,60)',
-        f'lte({mean("0", "0", left+"-2", "H-1")},7)',
-        f'lte({mean(right+"+1", "0", "W-1", "H-1")},7)',
+        f'lte({left_bar},7)',
+        f'lte({right_bar},7)',
         f'gt({mean(left, "1", left+"+3", "H-2")},18)',
         f'gt({mean(right+"-4", "1", right+"-1", "H-2")},18)',
         f'gt({mean(left, "0", right+"-1", "2")},18)',
         f'gt({mean(left, "H-4", right+"-1", "H-1")},18)',
     ]
     match = '*'.join(checks)
-    # Evaluate the area tests once per sample. In the 1x1 decision filter
-    # register 0 counts matches and register 1 counts misses. Register 2
-    # latches the view after 20 hits (4 s) or 3 misses (0.6 s) at 5 Hz.
-    decision = ('st(0,if(p(0,0),min(20,ld(0)+1),0));'
-                'st(1,if(p(0,0),0,min(3,ld(1)+1)));'
-                'st(2,if(gte(ld(0),20),255,if(gte(ld(1),3),0,ld(2))))')
+    wide = f'gt({left_bar},18)*gt({right_bar},18)'
+    evidence = f'if({match},2,if({wide},1,0))'
+    # At 5 Hz, acquire after four seconds of confirmed pillarboxing and
+    # release after three seconds of confirmed full-width picture. A fade,
+    # logo, or otherwise ambiguous shot holds the established view.
+    decision = ('st(0,if(eq(p(0,0),2),min(20,ld(0)+1),if(eq(p(0,0),1),0,ld(0))));'
+                'st(1,if(eq(p(0,0),1),min(15,ld(1)+1),0));'
+                'st(2,if(gte(ld(0),20),255,if(gte(ld(1),15),0,ld(2))))')
     return (f"select='not(mod(n,5))',{thumbnail},format=gray,"
-            f"geq=lum='if(X+Y,0,{match})',crop=1:1:0:0,"
+            f"geq=lum='if(X+Y,0,{evidence})',crop=1:1:0:0,"
             f"geq=lum='{decision}',scale=720:576:flags=neighbor,format=gray")
 
 

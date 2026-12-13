@@ -25,16 +25,17 @@ locked to the guide's clock however long it runs.
 GET /           status page (what is on, what is being streamed)
 GET /now.json   the same as JSON
 """
-import argparse, json, os, queue, select, socket, subprocess, sys, tempfile, threading, time
+import argparse, json, os, queue, select, socket, subprocess, sys, threading, time
 from collections import deque
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.client import HTTPException
 from pathlib import Path
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, urljoin
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pace_channels import (RATE, RadioStation, LiveChannel, load_radio, load_settings, load_lineup, read_lineup, redact,
+                           preferred_versions,
                            lineup_tables, carousel,  # noqa: E402
                            MUSIC_PID, MUSIC_PMT, MUSIC_SID, HOME_TSID, CHAN_TSID, transport_of)
 from pace_radio import RadioMetadata
@@ -79,14 +80,24 @@ def pal_video_filter(letterbox, crop=None):
     return prefix + geometry + ',setsar=16/15,fps=25,format=yuv420p,setfield=tff'
 
 
-def live_video_filter(letterbox):
+def live_video_filter(letterbox, *, auto_crop=True, monitor=False):
     """Switch PAL views in the encoder, keeping one IPTV input and one audio timeline."""
     from pace_geometry import live_pillarbox_mask
 
     # Both views have the same PAL geometry and timestamps. An opaque mask
     # shows the centred 4:3 view. A transparent mask passes the normal view.
     centre = "crop=w='max(2,min(iw,round(ih*4/(3*max(sar,0.01))/2)*2))'"
-    return (f'fps=25,split=3[normal][centre][sample];'
+    watch = ''
+    if monitor:
+        # Inspect a thumbnail from the same input. A normal static shot emits
+        # one event. A later scene change re-arms recovery after an actual tune.
+        watch = ("split[video][watch];[watch]fps=3,scale=96:54:flags=area,"
+                 "freezedetect=n=-60dB:d=20,scdet=threshold=6,"
+                 "metadata=mode=print:key=lavfi.freezedetect.freeze_start:file='pipe\\:2':direct=1,"
+                 "metadata=mode=print:key=lavfi.scd.time:file='pipe\\:2':direct=1,nullsink;[video]")
+    if not auto_crop:
+        return watch + pal_video_filter(letterbox)
+    return (watch + f'fps=25,split=3[normal][centre][sample];'
             f'[normal]{pal_video_filter(letterbox)}[base];'
             f'[centre]{centre},{pal_video_filter(False)}[zoom];'
             f'[sample]{live_pillarbox_mask()}[mask];'
@@ -94,7 +105,7 @@ def live_video_filter(letterbox):
             f'[base][foreground]overlay,setsar=16/15,setfield=tff')
 
 
-def live_input(url, retry, log):
+def live_input(url, retry, log, quality='Best available'):
     """Select an HLS program and its audio, keeping media playlists and plain TS usable."""
     source, program = url, '0'
     options = ['-rw_timeout', '10000000', '-protocol_whitelist', 'http,https,tcp,tls,crypto',
@@ -105,8 +116,10 @@ def live_input(url, retry, log):
         try:
             base, playlist = get_playlist(url)
             variants = []
-            programs = (line for line in playlist.splitlines() if line.startswith('#EXT-X-STREAM-INF:'))
-            for index, line in enumerate(programs):
+            rows = [line.strip() for line in playlist.splitlines() if line.strip()]
+            programs = (i for i, line in enumerate(rows) if line.startswith('#EXT-X-STREAM-INF:'))
+            for index, i in enumerate(programs):
+                line = rows[i]
                 tags = attributes(line)
                 width, _, height = tags.get('RESOLUTION', '').partition('x')
                 pixels = int(width or 0) * int(height or 0)
@@ -114,16 +127,40 @@ def live_input(url, retry, log):
                 codecs = tags.get('CODECS', '').lower().split(',')
                 if not pixels and all(c.startswith(('mp4a', 'ac-3', 'ec-3', 'opus')) for c in codecs):
                     continue
-                variants.append((pixels, bandwidth, index, tags.get('RESOLUTION', '')))
+                child = rows[i+1] if i+1 < len(rows) and not rows[i+1].startswith('#') else ''
+                variants.append((pixels, bandwidth, index, tags.get('RESOLUTION', ''), child))
             if variants:
                 variants.sort(key=lambda variant: variant[:2], reverse=True)
-                _, bitrate, index, resolution = variants[retry % len(variants)]
+                variants = preferred_versions(variants, quality)
+                # Pluto's inspected master carries both a separate audio group
+                # and multiplexed A/V in the selected child. Keeping those
+                # tracks on one media timeline avoids independent ad decisions.
+                # If a Pluto child is video only, retry the same master program.
+                host = urlparse(base).hostname or ''
+                pluto = host == 'pluto.tv' or host.endswith('.pluto.tv')
+                if pluto:
+                    options += ['-live_start_index', '-1', '-dts_delta_threshold', '1']
+                rank = retry // 2 if pluto else retry
+                _, bitrate, index, resolution, child = variants[rank % len(variants)]
                 program = f'0:p:{index}'
                 source = base
+                if pluto and retry % 2 == 0 and child and '{$' not in child:
+                    child_url = urljoin(base, child)
+                    if urlparse(child_url).scheme in ('http', 'https'):
+                        source, program = child_url, '0'
                 log(f'HLS rendition {index}: {resolution or "resolution unlisted"}, {bitrate / 1000000:.2f} Mbit/s')
         except (OSError, ValueError, HTTPException):
             log('HLS master lookup unavailable; opening the configured feed directly')
     return [*options, '-i', source, '-map', program + ':v:0', '-map', program + ':a:0']
+
+
+def pal_encoder(quality):
+    # Keep peak video inside the fixed 6.25 Mbit/s transport budget.
+    best = quality not in ('Balanced', 'Lowest bandwidth')
+    rate = 4600 if best else 3400 if quality == 'Lowest bandwidth' else VIDEO_KBPS
+    return ['-c:v', 'mpeg2video', '-flags', '+ilme+ildct', '-g', '12', '-bf', '2',
+            *(['-mbd', 'rd', '-trellis', '1'] if best else []),
+            '-b:v', f'{rate}k', '-maxrate', '4900k', '-bufsize', '1835k']
 
 
 def pid_of(p):
@@ -132,6 +169,10 @@ def pid_of(p):
 
 class ClientDisconnected(ConnectionError):
     pass
+
+
+class MediaStall(RuntimeError):
+    """End the response so the relay discards stale data and reopens this same tune."""
 
 
 class TVAudioFrames:
@@ -183,6 +224,9 @@ class Weaver:
     def __init__(self, si, av_pids, extra=None, tv_audio_pid=None):
         self.av = set(av_pids)
         self.audio_frames = TVAudioFrames(tv_audio_pid) if tv_audio_pid is not None else None
+        self.video_pids = self.av - {tv_audio_pid} if self.audio_frames else set()
+        self.last_video_slot = 0
+        self.last_audio_slot = 0
         self.extra = extra
         self.slot = 0
         self.cc = {}
@@ -212,10 +256,13 @@ class Weaver:
             if self.audio_frames and pid == self.audio_frames.pid:
                 self.audio_frames.accept(p)
             elif pid in self.av:
+                if pid in self.video_pids and p[1] & 0x40 and p[3] & 0x10:
+                    self.last_video_slot = self.slot
                 return self.stamp(p)
         # Use audio or spare mux slots to finish a validated frame, including
         # across item boundaries. Video carries the PCR and keeps its slots.
         if self.audio_frames and self.audio_frames.ready:
+            self.last_audio_slot = self.slot
             return self.stamp(self.audio_frames.ready.popleft())
         if self.si:
             due, sp = self.si[self.k % len(self.si)]
@@ -330,6 +377,8 @@ class Session:
                 self.channel()
         except ClientDisconnected as e:
             why = f'box disconnected ({e})'
+        except MediaStall as e:
+            why = f'{e}; relay will reopen the tuned channel'
         except Exception:
             import traceback
             why = 'error:\n' + traceback.format_exc()
@@ -356,9 +405,28 @@ class Session:
         """Read complete packets with a bounded stall timeout and reap FFmpeg on every exit."""
         chunks = queue.Queue(maxsize=4)
         finished = threading.Event()
-        with tempfile.TemporaryFile() as errors, subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=errors,
+        frozen = threading.Event()
+        errors = deque(maxlen=8)
+        weaver.last_video_slot = weaver.last_audio_slot = weaver.slot
+        live = isinstance(self.chan, LiveChannel)
+        recovery_key = (self.connection.getpeername()[0], self.chan.i) if live else None
+        with subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)) as proc:
+            def read_errors():
+                for line in proc.stderr:
+                    if live and line.startswith(b'lavfi.freezedetect.freeze_start='):
+                        with self.srv.session_lock:
+                            if recovery_key not in self.srv.frozen_channels:
+                                self.srv.frozen_channels.add(recovery_key)
+                                frozen.set()
+                    elif live and line.startswith(b'lavfi.scd.time='):
+                        with self.srv.session_lock:
+                            self.srv.frozen_channels.discard(recovery_key)
+                        frozen.clear()
+                    elif not line.startswith(b'frame:'):
+                        errors.append(line[-1600:])
+
             def read():
                 try:
                     while not finished.is_set():
@@ -375,16 +443,22 @@ class Session:
                     pass
 
             reader = threading.Thread(target=read, name='ffmpeg output', daemon=True)
+            diagnostics = threading.Thread(target=read_errors, name='ffmpeg diagnostics', daemon=True)
+            diagnostics.start()
             reader.start()
             try:
                 deadline = time.monotonic() + 15
                 while target is None or self.sent < target:
                     if self.stopped.is_set():
                         raise ClientDisconnected('playout stopped')
+                    if frozen.is_set():
+                        raise MediaStall('IPTV picture stayed still for 20 seconds')
                     try:
                         chunk = chunks.get(timeout=0.25)
                     except queue.Empty:
                         if time.monotonic() >= deadline:
+                            if self.first_data and weaver.video_pids:
+                                raise MediaStall('TV encoder stopped delivering packets for 15 seconds')
                             raise RuntimeError('FFmpeg produced no data for 15 seconds')
                         continue
                     if not self.first_data and chunk:
@@ -393,8 +467,8 @@ class Session:
                                      f'{time.time() - self.start:.1f} s after the tune')
                     if not chunk:
                         if proc.wait(timeout=2):
-                            errors.seek(max(0, errors.seek(0, os.SEEK_END) - 1600))
-                            detail = errors.read().decode('utf-8', 'replace').strip()
+                            diagnostics.join()
+                            detail = b''.join(errors)[-1600:].decode('utf-8', 'replace').strip()
                             raise RuntimeError(redact(detail or f'FFmpeg exited with code {proc.returncode}'))
                         break
                     size = len(chunk) // P * P
@@ -403,12 +477,17 @@ class Session:
                     self.send(b''.join(weaver.packet(chunk[i:i + P]) if chunk[i] == 0x47 else weaver.packet()
                                        for i in range(0, size, P)))
                     self.update_si(weaver)
+                    if weaver.video_pids and (weaver.slot - weaver.last_video_slot) * P > 5 * RATE:
+                        raise MediaStall('TV stream advanced five seconds without a video PES start')
+                    if weaver.audio_frames and (weaver.slot - weaver.last_audio_slot) * P > 5 * RATE:
+                        raise MediaStall('TV stream advanced five seconds without a complete audio frame')
                     deadline = time.monotonic() + 15
             finally:
                 finished.set()
                 if proc.poll() is None:
                     proc.kill()
                 reader.join()
+                diagnostics.join()
 
     def music(self):
         """The EPG Background Audio service: the line-up's period MP2, looped, on its PID - a
@@ -472,11 +551,15 @@ class Session:
                     self.transcode(cmd, w)
                 finally:
                     self.end_subtitles()
-            except ClientDisconnected:
+            except (ClientDisconnected, MediaStall):
                 raise
             except (OSError, RuntimeError, subprocess.SubprocessError):
                 pass
-            retry = retry + 1 if self.sent - start < 5 * RATE else 0
+            # A fresh encoder starts a new PCR/PTS timeline. Let the relay
+            # reacquire it with a clean ring after an established feed ends.
+            if self.sent - start >= 5 * RATE:
+                raise MediaStall('established IPTV encoder ended')
+            retry += 1
             self.srv.log(f'{c.name}: live stream ended, reconnecting')
             self.stuff(w, self.sent + RATE // P * P)
             if self.stopped.wait(1):
@@ -484,11 +567,13 @@ class Session:
 
     def live_cmd(self, retry):
         c = self.chan
+        settings = self.srv.settings
+        quality = settings.get('stream_quality', 'Best available')
+        video_filter = live_video_filter(self.letterbox, auto_crop=settings.get('auto_pillarbox', True), monitor=True)
         return [self.srv.settings['ffmpeg'], '-hide_banner', '-loglevel', 'error', '-nostdin',
-                *live_input(c.url, retry, self.srv.log),
-                '-vf', live_video_filter(self.letterbox), '-af', normalised_audio(TV_LUFS, live=True),
-                '-c:v', 'mpeg2video', '-flags', '+ilme+ildct', '-g', '12', '-bf', '2',
-                '-b:v', f'{VIDEO_KBPS}k', '-maxrate', f'{VIDEO_KBPS + 600}k', '-bufsize', '1835k',
+                *live_input(c.url, retry, self.srv.log, quality),
+                '-vf', video_filter, '-af', normalised_audio(TV_LUFS, live=True),
+                *pal_encoder(quality),
                 '-c:a', 'mp2', '-ar', '48000', '-ac', '2', '-b:a', f'{AUDIO_KBPS}k',
                 '-streamid', f'0:{c.video_pid}', '-streamid', f'1:{c.audio_pid}',
                 '-mpegts_pmt_start_pid', str(c.pmt_pid), '-mpegts_service_id', str(c.sid),
@@ -518,7 +603,7 @@ class Session:
                 finally:
                     self.end_subtitles()
                 failed, failures = None, 0
-            except ClientDisconnected:
+            except (ClientDisconnected, MediaStall):
                 raise
             except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as e:
                 self.srv.log(f"{c.name}: {it['title']} unavailable: {e}")
@@ -551,6 +636,7 @@ class Server(ThreadingHTTPServer):
         self.lineup_path = lineup
         self.history = deque(maxlen=40)
         self.session_lock = threading.Lock()
+        self.frozen_channels = set()
         self.sessions = set()
         self.requests = set()
         self.closing = False
@@ -608,11 +694,9 @@ class Server(ThreadingHTTPServer):
                             continue
                         item, _, _ = channel.at(time.time())
                         source = item['source']
-                        hit = self.media.cache.get(self.media.key(source), {})
-                        if not hit.get('pillarbox_checked') and source not in self._geometry_pending:
-                            info = self.media.probe(source)
-                            if info.get('video'):
-                                self.source_crop(source, info)
+                        info = self.media.probe(source)
+                        if info.get('video'):
+                            self.source_crop(source, info)
             except Exception:
                 pass
             time.sleep(20)
@@ -626,7 +710,7 @@ class Server(ThreadingHTTPServer):
                 continue
             try:
                 crop = detect_pillarbox(self.media.ffmpeg, info.get('input') or source, info['video'], info['duration'])
-                key = self.media.key(source)
+                key = info.get('geometry_key') or self.media.key(source)
                 with self.media.cache_lock:
                     hit = self.media.cache.setdefault(key, {})
                     hit['pillarbox_checked'] = True
@@ -638,18 +722,19 @@ class Server(ThreadingHTTPServer):
             except Exception as exc:
                 self.log(f'Pillarbox analysis unavailable ({type(exc).__name__})')
             finally:
-                self._geometry_pending.discard(source)
+                self._geometry_pending.discard(info.get('geometry_key') or self.media.key(source))
 
     def source_crop(self, source, info):
         if not self.settings.get('auto_pillarbox', True):
             return None
-        hit = self.media.cache.get(self.media.key(source), {})
-        if not hit.get('pillarbox_checked') and source not in self._geometry_pending:
-            self._geometry_pending.add(source)
+        key = info.get('geometry_key') or self.media.key(source)
+        hit = self.media.cache.get(key, {})
+        if not hit.get('pillarbox_checked') and key not in self._geometry_pending:
+            self._geometry_pending.add(key)
             try:
                 self._geometry_queue.put_nowait((source, info))
             except queue.Full:
-                self._geometry_pending.discard(source)
+                self._geometry_pending.discard(key)
         return hit.get('pillarbox_crop')
 
     def server_close(self):
@@ -800,8 +885,7 @@ class Server(ThreadingHTTPServer):
         cmd += ['-map', '0:v:0', '-map', amap,
                 '-vf', pal_video_filter(letterbox, self.source_crop(source, info)),
                 '-af', audio_filter,
-                '-c:v', 'mpeg2video', '-flags', '+ilme+ildct', '-g', '12', '-bf', '2',
-                '-b:v', f'{VIDEO_KBPS}k', '-maxrate', f'{VIDEO_KBPS + 600}k', '-bufsize', '1835k',
+                *pal_encoder(self.settings.get('stream_quality', 'Best available')),
                 '-c:a', 'mp2', '-b:a', f'{AUDIO_KBPS}k',
                 '-streamid', f'0:{c.video_pid}', '-streamid', f'1:{c.audio_pid}',
                 '-mpegts_pmt_start_pid', str(c.pmt_pid), '-mpegts_service_id', str(c.sid),
