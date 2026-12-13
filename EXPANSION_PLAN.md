@@ -158,8 +158,54 @@ flash has separate `INTERACTIVE_SVC` and `DATA_CAROUSEL_SVC` strings at
 offsets 0xAF021 and 0xAF03F. The background loader also has diagnostics for
 directory CRC, producer ID, application ID and directory signature checks
 between 0x28D48 and 0x28F3C. These give specific places to trace receipt
-of a compatible application directory. A launchable service still needs a
-matching directory and module fixture.
+of a compatible application directory.
+
+### Preserved Sky broadcasts
+
+The UK 12.110 GHz recording contains three original OpenTV directories. All
+three identify their provider as Sky Active. The captured PMTs associate each
+with stream type 0x05 and the four-byte private data indicator `OTV\0`.
+Descriptor 0x90 gives the private table ID. [TSDuck capture and decoded PMTs](https://tsduck.io/streams/uk-italy-bskyb/)
+
+| Application | PID / table | Modules recovered / listed | Recovered material |
+| --- | --- | --- | --- |
+| `mysky` | 0x0887 / 0x90 | 4 / 4 | M, SHARED, SD, signal |
+| Sky Sports Football Interactive (`main`) | 0x0901 / 0xC0 | 6 / 47 | SPLASHCODE, SPLASH, APP, RES, CONFIG, HELP |
+| `catchup` | 0x090F / 0x90 | 1 / 1 | C |
+
+Run the reader from the repository root against a local capture. It writes a
+JSON inventory to standard output. The optional output directory receives
+complete objects, including their original wrappers and trailers. The reader
+checks section CRCs, fragment coverage, conflicting data and directory bounds.
+
+```sh
+python tools/inspect_opentv_carousel.py sky_282E_12110.ts 0x887:0x90 0x901:0xc0 0x90f:0x90 --output uk-objects > uk.json
+python tools/inspect_opentv_carousel.py sky_italia_130E_11842.ts 0x55:0xc0 0x30c:0x90 0x898:0x90 --output italy-objects > italy.json
+python tools/test_opentv_carousel.py
+```
+
+The UK capture (SHA-256 `0f1011de561bd7dc835e180ec0491a76ace46a705573a8fc000c0e816587f177`)
+yielded 14 complete objects including three directories. The Italian capture
+yielded 24 including directories for DDC_V5, a SkyInforma build and 2trigger.
+In an isolated Pace RAM image, the original MIPS16 routines at 0x8008DB88,
+0x8008DB94 and 0x8008DC2C returned the provider-record pointer, application-name
+pointer and module count for all six directories. The provider string starts
+20 bytes into the provider record. Each result matched the offline decoder. Run
+`python tools/probe_opentv_directory.py FLASH_U202.bin hw_stop_ram.bin DIRECTORY.bin`
+to repeat the firmware check using a recovered module-zero object.
+
+For a first native launch, use the single-module `catchup` capture to trace
+the PMT, service registration and module request on the normal tune path.
+Loading the object, receiving a remote key and returning to TV still need a
+firmware integration test. The football HELP object identifies the service,
+while its directory also names feeds such as VIDEOMENU and STATSNEWS that were
+absent from the recovered objects.
+
+The 2007 games menu also links to browser builds. The 93 Denki builds checked
+contain WebAssembly and separate asset packs. These provide a gameplay reference.
+An original broadcast game directory and O-code are still needed to test a
+Gamestar title on the core. The OpenTV SDK 3.2 archive supplies the GNU toolchain
+and postlink section definitions. [Game catalogue](https://stb-gaming.github.io/sky-games/menus/sky-games-2007/) · [Archived OpenTV toolchain](https://archive.org/details/optv_sdk32_gnu_cd)
 
 **First milestone:** load a minimal application through the real firmware's
 download path, show a line of text, accept a coloured key, and exit to TV.
