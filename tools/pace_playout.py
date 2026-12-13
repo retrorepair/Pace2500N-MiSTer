@@ -29,6 +29,7 @@ import argparse, json, os, queue, select, socket, subprocess, sys, tempfile, thr
 from collections import deque
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.client import HTTPException
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
@@ -40,6 +41,7 @@ from pace_radio import RadioMetadata
 from pace_teletext import Carousel as TeletextCarousel
 from pace_teletext_pages import InformationPages
 from pace_subtitles import SubtitleReader
+from pace_hls_subtitles import attributes, get as get_playlist
 
 P = 188
 NULL = bytes([0x47, 0x1f, 0xff, 0x10]) + b'\xff' * 184
@@ -50,10 +52,18 @@ CHUNK_PACKETS = 348
 # Guide 10 LU below TV, with room for the MP2 encoder's peak overshoot.
 TV_LUFS, GUIDE_LUFS, TRUE_PEAK = -24, -34, -3
 STEREO_48K = 'aresample=48000,aformat=channel_layouts=stereo'
+# One MPEG-1 Layer II frame at 192 kb/s and 48 kHz is 576 bytes (24 ms).
+# Five-frame bursts from the default TS mux put extra pressure on the decoder.
+MP2_FRAME_BYTES = AUDIO_KBPS * 3
+MP2_PES = ['-pes_payload_size', str(MP2_FRAME_BYTES)]
 
 
-def normalised_audio(target):
-    return f'{STEREO_48K},loudnorm=I={target}:TP={TRUE_PEAK}:LRA=18,aresample=48000'
+def normalised_audio(target, *, live=False):
+    stereo = 'aresample=48000:async=1,aformat=channel_layouts=stereo' if live else STEREO_48K
+    filters = f'{stereo},loudnorm=I={target}:TP={TRUE_PEAK}:LRA=18,aresample=48000'
+    # The source clock may jump at an HLS splice. After resampling, timestamp
+    # the continuous output PCM by sample count, preserving the initial A/V offset.
+    return filters + ',asetpts=STARTPTS+N/SR/TB' if live else filters
 
 
 def pal_video_filter(letterbox, crop=None):
@@ -69,6 +79,53 @@ def pal_video_filter(letterbox, crop=None):
     return prefix + geometry + ',setsar=16/15,fps=25,format=yuv420p,setfield=tff'
 
 
+def live_video_filter(letterbox):
+    """Switch PAL views in the encoder, keeping one IPTV input and one audio timeline."""
+    from pace_geometry import live_pillarbox_mask
+
+    # Both views have the same PAL geometry and timestamps. An opaque mask
+    # shows the centred 4:3 view. A transparent mask passes the normal view.
+    centre = "crop=w='max(2,min(iw,round(ih*4/(3*max(sar,0.01))/2)*2))'"
+    return (f'fps=25,split=3[normal][centre][sample];'
+            f'[normal]{pal_video_filter(letterbox)}[base];'
+            f'[centre]{centre},{pal_video_filter(False)}[zoom];'
+            f'[sample]{live_pillarbox_mask()}[mask];'
+            f'[zoom][mask]alphamerge[foreground];'
+            f'[base][foreground]overlay,setsar=16/15,setfield=tff')
+
+
+def live_input(url, retry, log):
+    """Select an HLS program and its audio, keeping media playlists and plain TS usable."""
+    source, program = url, '0'
+    options = ['-rw_timeout', '10000000', '-protocol_whitelist', 'http,https,tcp,tls,crypto',
+               '-fflags', '+discardcorrupt']
+    if '.m3u8' in url.lower():
+        # An ad splice may give the returning programme a new elementary PID.
+        options += ['-extension_picky', '0', '-seg_format_options', 'merge_pmt_versions=1']
+        try:
+            base, playlist = get_playlist(url)
+            variants = []
+            programs = (line for line in playlist.splitlines() if line.startswith('#EXT-X-STREAM-INF:'))
+            for index, line in enumerate(programs):
+                tags = attributes(line)
+                width, _, height = tags.get('RESOLUTION', '').partition('x')
+                pixels = int(width or 0) * int(height or 0)
+                bandwidth = int(tags.get('BANDWIDTH', 0))
+                codecs = tags.get('CODECS', '').lower().split(',')
+                if not pixels and all(c.startswith(('mp4a', 'ac-3', 'ec-3', 'opus')) for c in codecs):
+                    continue
+                variants.append((pixels, bandwidth, index, tags.get('RESOLUTION', '')))
+            if variants:
+                variants.sort(key=lambda variant: variant[:2], reverse=True)
+                _, bitrate, index, resolution = variants[retry % len(variants)]
+                program = f'0:p:{index}'
+                source = base
+                log(f'HLS rendition {index}: {resolution or "resolution unlisted"}, {bitrate / 1000000:.2f} Mbit/s')
+        except (OSError, ValueError, HTTPException):
+            log('HLS master lookup unavailable; opening the configured feed directly')
+    return [*options, '-i', source, '-map', program + ':v:0', '-map', program + ':a:0']
+
+
 def pid_of(p):
     return ((p[1] & 0x1f) << 8) | p[2]
 
@@ -77,13 +134,55 @@ class ClientDisconnected(ConnectionError):
     pass
 
 
+class TVAudioFrames:
+    """Hold one frame until every TS payload has arrived from the TV encoder."""
+
+    def __init__(self, pid):
+        self.pid = pid
+        self.ready = deque()
+        self.pending = []
+        self.remaining = 0
+        self.cc = 0
+
+    def accept(self, packet):
+        # The local mux puts one 24 ms MP2 frame in each audio PES. A scheduled
+        # item can end at *any* TS packet, and a dead encoder can end mid-frame.
+        # Abandon that fragment rather than splice the next header into MP2 data.
+        flags = packet[3]
+        start = 5 + packet[4] if flags & 0x20 else 4
+        if packet[1] & 0x80 or flags & 0xc0:
+            self.remaining = 0
+        elif flags & 0x10 and start < P:
+            cc = flags & 15
+            if packet[1] & 0x40:
+                self.pending.clear()
+                self.remaining = 0
+                if (start + 9 <= P and packet[start:start+3] == b'\x00\x00\x01'
+                        and 0xc0 <= packet[start+3] <= 0xdf):
+                    size = 6 + int.from_bytes(packet[start+4:start+6], 'big')
+                    if size == 9 + packet[start+8] + MP2_FRAME_BYTES:
+                        self.remaining = size
+            elif cc != (self.cc + 1) & 15:
+                self.remaining = 0
+            self.cc = cc
+            if self.remaining:
+                self.remaining -= P - start
+                self.pending.append(packet)
+                if self.remaining == 0:
+                    self.ready.extend(self.pending)
+                if self.remaining <= 0:
+                    self.remaining = 0
+                    self.pending.clear()
+
+
 class Weaver:
     """Constant-rate multiplex: the channel's A/V packets pass; every other slot
     (ffmpeg's own PSI, stuffing) carries the next due guide-data packet or a
     null packet. Continuity counters are renumbered for every PID, so the
     joins between ffmpeg runs are seamless to the demux."""
-    def __init__(self, si, av_pids, extra=None):
+    def __init__(self, si, av_pids, extra=None, tv_audio_pid=None):
         self.av = set(av_pids)
+        self.audio_frames = TVAudioFrames(tv_audio_pid) if tv_audio_pid is not None else None
         self.extra = extra
         self.slot = 0
         self.cc = {}
@@ -108,8 +207,16 @@ class Weaver:
     def packet(self, p=None):
         now = self.slot * P / RATE
         self.slot += 1
-        if p is not None and pid_of(p) in self.av:
-            return self.stamp(p)
+        if p is not None:
+            pid = pid_of(p)
+            if self.audio_frames and pid == self.audio_frames.pid:
+                self.audio_frames.accept(p)
+            elif pid in self.av:
+                return self.stamp(p)
+        # Use audio or spare mux slots to finish a validated frame, including
+        # across item boundaries. Video carries the PCR and keeps its slots.
+        if self.audio_frames and self.audio_frames.ready:
+            return self.stamp(self.audio_frames.ready.popleft())
         if self.si:
             due, sp = self.si[self.k % len(self.si)]
             due += self.base + (self.k // len(self.si)) * self.period
@@ -155,8 +262,8 @@ class Session:
         text = reader.text(max(0, when - self.subtitle_origin - float(self.srv.settings.get('subtitle_delay', .7)))) if reader else ''
         return self.ttx.packet(when, text, reader.raw if reader else None)
 
-    def weaver(self, pids):
-        return Weaver(self.si(), pids, self.text_packet)
+    def weaver(self, pids, *, tv_audio_pid=None):
+        return Weaver(self.si(), pids, self.text_packet, tv_audio_pid)
 
     def start_subtitles(self, source, start, length, weaver):
         self.end_subtitles()
@@ -315,7 +422,7 @@ class Session:
                '-af', normalised_audio(GUIDE_LUFS),
                '-c:a', 'mp2', '-ar', '48000', '-ac', '2', '-b:a', f'{AUDIO_KBPS}k',
                '-streamid', f'0:{MUSIC_PID}', '-mpegts_pmt_start_pid', str(MUSIC_PMT),
-               '-mpegts_service_id', str(MUSIC_SID), '-muxrate', str(RATE * 8), '-f', 'mpegts', 'pipe:1']
+               '-mpegts_service_id', str(MUSIC_SID), *MP2_PES, '-muxrate', str(RATE * 8), '-f', 'mpegts', 'pipe:1']
         try:
             self.transcode(cmd, w)
         except (OSError, RuntimeError, subprocess.SubprocessError) as e:
@@ -334,7 +441,7 @@ class Session:
                '-i', station.url, '-map', '0:a:0', '-af', normalised_audio(TV_LUFS),
                '-c:a', 'mp2', '-ar', '48000', '-ac', '2', '-b:a', f'{AUDIO_KBPS}k',
                '-streamid', f'0:{station.audio_pid}', '-mpegts_pmt_start_pid', str(station.pmt_pid),
-               '-mpegts_service_id', str(station.sid), '-muxrate', str(RATE * 8),
+               '-mpegts_service_id', str(station.sid), *MP2_PES, '-muxrate', str(RATE * 8),
                '-f', 'mpegts', 'pipe:1']
         while not self.stopped.is_set():
             try:
@@ -354,22 +461,12 @@ class Session:
         c = self.chan
         self.srv.log(f'{c.name}: opening live TV')
         self.item = dict(kind='live', title='Live TV', source=c.url)
-        w = self.weaver((c.video_pid, c.audio_pid))
-        cmd = [self.srv.settings['ffmpeg'], '-hide_banner', '-loglevel', 'error', '-nostdin',
-               '-rw_timeout', '10000000', '-protocol_whitelist', 'http,https,tcp,tls,crypto']
-        if '.m3u8' in c.url:
-            # FAST channels (Amagi etc.) splice adverts in as segments with unusual URL endings
-            cmd += ['-extension_picky', '0']
-        cmd += ['-i', c.url, '-map', '0:v:0', '-map', '0:a:0',
-                '-vf', pal_video_filter(self.letterbox), '-af', normalised_audio(TV_LUFS),
-                '-c:v', 'mpeg2video', '-flags', '+ilme+ildct', '-g', '12', '-bf', '2',
-                '-b:v', f'{VIDEO_KBPS}k', '-maxrate', f'{VIDEO_KBPS + 600}k', '-bufsize', '1835k',
-                '-c:a', 'mp2', '-ar', '48000', '-ac', '2', '-b:a', f'{AUDIO_KBPS}k',
-                '-streamid', f'0:{c.video_pid}', '-streamid', f'1:{c.audio_pid}',
-                '-mpegts_pmt_start_pid', str(c.pmt_pid), '-mpegts_service_id', str(c.sid),
-                '-muxrate', str(RATE * 8), '-pcr_period', '20', '-muxdelay', '0.7', '-f', 'mpegts', 'pipe:1']
+        w = self.weaver((c.video_pid, c.audio_pid), tv_audio_pid=c.audio_pid)
+        retry = 0
         while not self.stopped.is_set():
+            start = self.sent
             try:
+                cmd = self.live_cmd(retry)
                 self.start_subtitles(c.url, 0, None, w)
                 try:
                     self.transcode(cmd, w)
@@ -379,14 +476,27 @@ class Session:
                 raise
             except (OSError, RuntimeError, subprocess.SubprocessError):
                 pass
+            retry = retry + 1 if self.sent - start < 5 * RATE else 0
             self.srv.log(f'{c.name}: live stream ended, reconnecting')
             self.stuff(w, self.sent + RATE // P * P)
             if self.stopped.wait(1):
                 return
 
+    def live_cmd(self, retry):
+        c = self.chan
+        return [self.srv.settings['ffmpeg'], '-hide_banner', '-loglevel', 'error', '-nostdin',
+                *live_input(c.url, retry, self.srv.log),
+                '-vf', live_video_filter(self.letterbox), '-af', normalised_audio(TV_LUFS, live=True),
+                '-c:v', 'mpeg2video', '-flags', '+ilme+ildct', '-g', '12', '-bf', '2',
+                '-b:v', f'{VIDEO_KBPS}k', '-maxrate', f'{VIDEO_KBPS + 600}k', '-bufsize', '1835k',
+                '-c:a', 'mp2', '-ar', '48000', '-ac', '2', '-b:a', f'{AUDIO_KBPS}k',
+                '-streamid', f'0:{c.video_pid}', '-streamid', f'1:{c.audio_pid}',
+                '-mpegts_pmt_start_pid', str(c.pmt_pid), '-mpegts_service_id', str(c.sid),
+                *MP2_PES, '-muxrate', str(RATE * 8), '-pcr_period', '20', '-muxdelay', '0.7', '-f', 'mpegts', 'pipe:1']
+
     def channel(self):
         c = self.chan
-        w = self.weaver((c.video_pid, c.audio_pid))
+        w = self.weaver((c.video_pid, c.audio_pid), tv_audio_pid=c.audio_pid)
         failed, failures = None, 0
         while True:
             on_air = self.schedule_time()
@@ -695,7 +805,7 @@ class Server(ThreadingHTTPServer):
                 '-c:a', 'mp2', '-b:a', f'{AUDIO_KBPS}k',
                 '-streamid', f'0:{c.video_pid}', '-streamid', f'1:{c.audio_pid}',
                 '-mpegts_pmt_start_pid', str(c.pmt_pid), '-mpegts_service_id', str(c.sid),
-                '-muxrate', str(RATE * 8), '-pcr_period', '20', '-muxdelay', '0.7', '-f', 'mpegts', 'pipe:1']
+                *MP2_PES, '-muxrate', str(RATE * 8), '-pcr_period', '20', '-muxdelay', '0.7', '-f', 'mpegts', 'pipe:1']
         return cmd
 
     def now(self):

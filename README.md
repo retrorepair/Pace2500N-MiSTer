@@ -68,6 +68,8 @@ Earlier captures from v0.7.7-rc2 show the existing Guide and playout features:
 | Reminders | working from the Guide grids, the genre pages and the channel banner: Select on a future programme adds it to the Personal Planner, overlaps get the box's own Reminder Clash screen, bookings survive changing channel, and at the start time the box shows "This programme is about to start" with Select to switch channel. Kept over a MiSTer power cycle from core V078 (EEPROM save file), being tested |
 | Widescreen pictures on a 4:3 TV | MiSTer OSD option **Widescreen on 4:3** letterboxes 16:9 and wider (v0.7.6) |
 | 4:3 programmes inside 16:9 files | **0.8.0B app:** background analysis detects sustained side bars and caches a crop; applies to scheduled files/Plex |
+| 4:3 programmes on IPTV | **Channel Builder development version:** sustained centred side bars trigger a 4:3 zoom during playback. When a widescreen advert or programme returns, the normal OSD framing resumes. Works with V080B. |
+| HLS picture quality and ad breaks | The development version chooses the highest advertised resolution, using bitrate to rank feeds without dimensions, and selects audio from the same HLS programme. It follows video PID changes across ad breaks. Output to the box remains 720×576i. |
 | Sound recovering after a damaged MP2 frame | about 50-75 ms instead of silence for the rest of the stream (v0.7.7, verified in simulation) |
 | TV sound in the EPG | muted while the firmware tunes to the Guide transponder |
 | Plex library as a programme source (single titles or whole libraries) | working (Sky Movies from Plex, v0.7.0) |
@@ -77,6 +79,12 @@ Earlier captures from v0.7.7-rc2 show the existing Guide and playout features:
 | Teletext over RGB SCART | Fixed page body/colours decoded on the user's Sony CRT with MiSTer Pi analogue I/O; V080B adds live transport-fed pages |
 | Page 888 subtitles | English text/Teletext extraction verified with real Plex SRT and IPTV WebVTT; FPGA packet path tested. Physical-TV overlay/timing feedback pending; **no OCR** |
 | Full A/V lip-sync | still unfinished |
+
+The development server sends one 24 ms MP2 frame per audio PES and checks that each TV
+audio frame arrived in full before sending it to the box. This covers interrupted encodes
+and programme cuts. Occasional audible stutter and loud garbling still need listening
+tests. A live Pluto feed can still freeze after continuity, and programme zoom can
+change during dark shots. The existing V080B release download predates these PC-side changes.
 
 ## How it fits together
 
