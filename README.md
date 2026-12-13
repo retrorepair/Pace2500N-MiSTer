@@ -7,23 +7,17 @@ served live from your PC (and optionally your Plex library), transcoded only
 while the box is tuned to them, with period adverts and continuity between
 programmes.
 
-**Latest release: V080B + Channel Builder 0.8.0B**, on the
-[`cold-boot` branch](https://github.com/retrorepair/Pace2500N-MiSTer/tree/cold-boot),
-tested on 22 November 2026. The firmware cold-boots entirely in FPGA from the
-original flash image, with an EEPROM save and live transport stream.
-**No `RAM.bin` or `STATE.bin` checkpoint is loaded.**
+**Latest release — V080B with Channel Builder 0.8.1**, tested on MiSTer on
+13 December 2026. The firmware cold-boots in FPGA from the original flash
+image, with an EEPROM save and live transport stream.
 
-This build adds live Teletext pages, page 888 text subtitles and automatic
-cropping of 4:3 programmes stored inside a 16:9 picture. All 48 non-HDMI timing
-checks and two four-minute hardware tests passed. Guide backgrounds and the
-corner logo survive a trip to live TV and back. Boot remains slow; physical-TV
-checks of the new live clock and timed subtitle overlay are still pending.
+Channel Builder now zooms pillarboxed 4:3 IPTV programmes, lets you choose
+IPTV and Plex quality, and reacquires a stalled channel automatically.
+The V080B core provides live Teletext, page 888 subtitles and the native Guide.
 
-**Downloads:** [V080B / v0.8.0-beta.2](https://github.com/retrorepair/Pace2500N-MiSTer/releases/tag/v0.8.0-beta.2)
-contains the tested `Pace2500N_V080B.rbf`, matching Live launcher and relay,
-Channel Builder 0.8.0B Windows app, and `SHA256SUMS.txt`. **V080B is the latest
-full release**, with GitHub's prerelease flag cleared. The existing tag and
-asset names are retained to preserve download links. Older v0.7.x packages use their own matching launcher/app and
+[Download v0.8.1](https://github.com/retrorepair/Pace2500N-MiSTer/releases/tag/v0.8.1)
+for the Windows app, MiSTer relay and installer, V080B bitstream, Live
+launcher and SHA-256 checksums. [Current source and installation guide](https://github.com/retrorepair/Pace2500N-MiSTer/tree/cold-boot). Older v0.7.x packages use their own matching launcher/app and
 [checkpoint-era instructions](https://github.com/retrorepair/Pace2500N-MiSTer/blob/v0.7.7-rc3/README.md).
 The installation instructions below describe V080B from this branch.
 
