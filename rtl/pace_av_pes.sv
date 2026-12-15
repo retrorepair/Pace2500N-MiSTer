@@ -36,8 +36,12 @@ module pace_av_pes #(parameter integer FIFO_BITS=12)(
  wire first_payload=pos==first_index;
  wire [3:0] v_now=(pusi && first_payload) ? 4'd1 : v_state;
  wire [3:0] a_now=(pusi && first_payload) ? 4'd1 : a_state;
- wire v_es=v_take && v_now==0 && v_run;
- wire a_es=a_take && a_now==0 && a_run;
+ // A PID change restarts that stream: drop queued bytes and wait for the new
+ // PID's next PES header (payload_unit_start) rather than joining mid-packet.
+ reg [12:0] last_vpid=13'h1fff,last_apid=13'h1fff;
+ wire v_retune=video_pid!=last_vpid,a_retune=audio_pid!=last_apid;
+ wire v_es=v_take && v_now==0 && v_run && !v_retune;
+ wire a_es=a_take && a_now==0 && a_run && !a_retune;
  function automatic [3:0] next_state(input [3:0] s,input [7:0] left);
   case(s)
    4'd0:next_state=4'd0;
@@ -50,8 +54,9 @@ module pace_av_pes #(parameter integer FIFO_BITS=12)(
   if(reset)begin pos<=0;sync_ok<=0;v_state<=0;a_state<=0;v_run<=0;a_run<=0;
    video_bytes<=0;audio_bytes<=0;video_dropped<=0;audio_dropped<=0;end
   else begin
-   if(!video_on)begin v_run<=0;v_state<=0;end
-   if(!audio_on)begin a_run<=0;a_state<=0;end
+   last_vpid<=video_pid;last_apid<=audio_pid;
+   if(!video_on || v_retune)begin v_run<=0;v_state<=0;end
+   if(!audio_on || a_retune)begin a_run<=0;a_state<=0;end
    if(ts_strobe)begin
     pos<=pos==8'd187 ? 8'd0 : pos+8'd1;
     case(pos)
@@ -82,9 +87,9 @@ module pace_av_pes #(parameter integer FIFO_BITS=12)(
  end
  // ---- output FIFOs (first-word fall-through)
  wire v_full,a_full;
- pace_av_fifo #(.BITS(FIFO_BITS)) vfifo(.clk(clk),.reset(reset || !video_on),.wr(v_es && !v_full),.din(ts_data),.full(v_full),
+ pace_av_fifo #(.BITS(FIFO_BITS)) vfifo(.clk(clk),.reset(reset || !video_on || v_retune),.wr(v_es && !v_full),.din(ts_data),.full(v_full),
   .dout(video_data),.valid(video_valid),.rd(video_valid && video_ready));
- pace_av_fifo #(.BITS(FIFO_BITS)) afifo(.clk(clk),.reset(reset || !audio_on),.wr(a_es && !a_full),.din(ts_data),.full(a_full),
+ pace_av_fifo #(.BITS(FIFO_BITS)) afifo(.clk(clk),.reset(reset || !audio_on || a_retune),.wr(a_es && !a_full),.din(ts_data),.full(a_full),
   .dout(audio_data),.valid(audio_valid),.rd(audio_valid && audio_ready));
 endmodule
 

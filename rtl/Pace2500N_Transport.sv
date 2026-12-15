@@ -9,7 +9,25 @@ localparam TTX_CONF=
 `else
 "";
 `endif
-localparam CONF_STR={"Pace2500N_TS;;","F0,BIN,Load FLASH_U202.bin;","F1,BIN,Load RAM checkpoint;","F2,BIN,Load CPU state;","F3,TS,Load transport stream (64MiB max);","S0,TS,Stream transport stream / live ring;","S1,BIN,EEPROM save (64 KiB);","O6,Widescreen on 4:3,Stretch,Letterbox;","O3,Display,Guide,Diagnostics;","O4,Diagnostic RF lock,From TS,Off;","O5,Broadcast clock (TOT),MiSTer RTC,TS file;","O7,Boot,Cold from flash,Checkpoint;",TTX_CONF,"-;","R0,Reset (reload checkpoint);","V,0.8.0B (live Teletext / 888)"};
+
+localparam CONF_STR={"Pace2500N_TS;;",
+                     "F0,BIN,Load FLASH_U202.bin;",
+							"F1,BIN,Load RAM checkpoint;",
+							"F2,BIN,Load CPU state;",
+							"F3,TS,Load transport stream (64MiB max);",
+							"S0,TS,Stream transport stream / live ring;",
+							"S1,BIN,EEPROM save (64 KiB);",
+							"O6,Widescreen on 4:3,Stretch,Letterbox;",
+							"O3,Display,Guide,Diagnostics;",
+							"O4,Diagnostic RF lock,From TS,Off;",
+							"O5,Broadcast clock (TOT),MiSTer RTC,TS file;",
+							"O7,Boot,Cold from flash,Checkpoint;",
+							TTX_CONF,
+							"O9,IR remote (USER_IO),On,Off;",
+							"-;",
+							"R0,Reset (reload checkpoint);",
+							"V,0.8.0B (live Teletext / 888)"};
+							
 wire clk_sys,clk_video,clk_mem,clk_dec,clk_dot,pll_locked;
 wire clk_cpu2x,clk_cpu1x;
 pll pll(.refclk(CLK_50M),.rst(1'b0),.outclk_0(clk_sys),.outclk_1(clk_video),
@@ -156,6 +174,24 @@ wire key_valid,key_pressed;wire [7:0] key_code,last_key;
 wire [31:0] key_count;
 pace_keyboard_remote keyboard(.clk(clk_sys),.reset(core_reset),.ps2_key(ps2_key),
  .event_valid(key_valid),.event_pressed(key_pressed),.remote_code(key_code),.event_count(key_count));
+// Real Sky / Sky+ / Sky+ HD handset: a demodulating IR receiver (active-low
+// output) on ANY USER_IO pin. The pins idle high (weak pull-ups, USER_OUT all
+// released), so their AND is the receiver output whichever pin it is on.
+// OSD "IR remote" Off ignores the port (e.g. a SNAC controller is plugged in).
+wire ir_valid,ir_pressed;wire [7:0] ir_code;wire [31:0] ir_frames;wire [19:0] ir_last_frame;
+pace_ir_remote #(.CLK_HZ(50000000)) ir_remote(.clk(clk_sys),.reset(core_reset),.enable(!status[9]),.ir_n(&USER_IN),
+ .event_valid(ir_valid),.event_pressed(ir_pressed),.remote_code(ir_code),
+ .frame_count(ir_frames),.last_frame(ir_last_frame));
+// Keyboard and handset share the firmware's remote-key path. Handset events
+// wait one clock, and yield to a keyboard event in the same cycle.
+reg ir_wait=0,ir_wait_pressed=0;reg [7:0] ir_wait_code=0;
+always @(posedge clk_sys)
+ if(core_reset)ir_wait<=0;
+ else if(ir_valid)begin ir_wait<=1;ir_wait_pressed<=ir_pressed;ir_wait_code<=ir_code;end
+ else if(!key_valid)ir_wait<=0;
+wire remote_valid=key_valid || ir_wait;
+wire remote_pressed=key_valid ? key_pressed : ir_wait_pressed;
+wire [7:0] remote_code=key_valid ? key_code : ir_wait_code;
 wire cq,cw,ca,cv,gq,gw,ga,gv,vq,va,vv,tq,ta,tv,dq,da;
 wire [28:0] cad,gad,vad,tad,dad;
 wire [63:0] cwd,gwd,dwd;wire [7:0] cbe,gbe,dbe;
@@ -224,7 +260,7 @@ wire lsi_bus;   // diagnostics (UART trace)
 wire [31:0] fp_debug;
 pace_guide_peripherals #(.CAPTURE_DMA(1)) devices(.clk(clk_sys),.reset(soc_reset),.hold(holding),.retired(retired),
  .io_req(device_req && !demux_selected && !image_hit),.io_we(iw),.io_addr(ia),.io_wdata(id),.io_size(iz),.io_rdata(pir),.io_ready(prdy),.io_irq(irq),
- .key_valid(key_valid),.key_pressed(key_pressed),.key_code(key_code),.gpu_start(gpu_start),
+ .key_valid(remote_valid),.key_pressed(remote_pressed),.key_code(remote_code),.gpu_start(gpu_start),
  .gpu_descriptor(gpu_descriptor),.osd_root(osd_root),.gpu_done(gpu_done),.transport_irq(demux_irq),.mpeg_irq(mpeg_irq),
  // tuner lock: a transport is arriving (loaded file, or a streamed/live image)
  .transport_lock((loaded_stream || streaming) && ts_packets>=3 && !status[4]),.model_halt(model_halt),
@@ -337,8 +373,30 @@ reg es_memory_q=0;
 reg guide_picture_held=0;
 reg [7:0] flush_count=0;
 wire live_video_requested=video_on && av_video[12:0]!=13'h1fff;
-wire decoder_handover=es_memory!=es_memory_q || (guide_picture_held && live_video_requested);
+// A new video PID (channel change with video left enabled) or a new stream
+// flushes the decoder too, so mpeg2 vld.v's post-flush re-align drops pictures
+// until an I-frame (and the leading B-frames after it) instead of predicting
+// the new channel from the old channel's reference frames. Not while the
+// decoder is fed from memory (Guide backdrop / firmware DMA picture).
+reg [12:0] previous_video_pid=13'h1fff;
+always @(posedge clk_sys)previous_video_pid<=av_video[12:0];
+wire video_retune=!es_memory &&
+                  ((video_on && previous_video_pid!=av_video[12:0]) || stream_restart || stream_loading);
+wire decoder_handover=es_memory!=es_memory_q || (guide_picture_held && live_video_requested) || video_retune;
 wire decoder_flush=decoder_handover || flush_count!=0;
+// Request for the video plane blank (below): a broadcast retune, or the
+// firmware switching video back on (it may clear bit 14 while it zaps, which
+// flushes the decoder through `enable`). Stretched to 256 clk_sys cycles so
+// clk_video always sees it. Not for the Guide/memory handovers, whose single
+// picture must stay visible.
+reg video_on_q=0;reg [7:0] retune_req=0;
+always @(posedge clk_sys)begin
+ video_on_q<=video_on;
+ if(core_reset)retune_req<=0;
+ else if(video_retune || (video_on && !video_on_q && !es_memory))retune_req<=8'd255;
+ else if(retune_req!=0)retune_req<=retune_req-1'b1;
+end
+wire retune_flush=retune_req!=0;
 always @(posedge clk_sys)begin
  // A successful native DMA7 proves this is the firmware's decoded picture.
  // Its display survives closing the memory input; a real TV video route or
@@ -441,8 +499,25 @@ always @(posedge clk_video)begin
 end
 wire show_still=still_on_s[2] && live_s[2];
 wire video_on_v=video_on_s[2] || show_still;
+// After a channel change the decoder output is not a finished picture until
+// the new channel's first I-frame is decoded (the raster otherwise shows a
+// part-decoded / zero frame store, which is dark green). Keep the video plane
+// black from the retune flush until three new pictures have been decoded, or
+// for at most ~2 s. dec_pictures (clk_dec) crosses as bit 0: it toggles once
+// per decoded picture, far slower than either clock.
+reg [2:0] retune_s=0,pic_s=0;reg [1:0] retune_pics=0;reg retune_blank=0;reg [26:0] retune_timer=0;
+always @(posedge clk_video)begin
+ retune_s<={retune_s[1:0],retune_flush};
+ pic_s<={pic_s[1:0],dec_pictures[0]};
+ if(retune_s[2])begin retune_blank<=1;retune_pics<=0;retune_timer<=0;end
+ else if(retune_blank)begin
+  retune_timer<=retune_timer+1'b1;
+  if(pic_s[2]!=pic_s[1] && retune_pics!=2'd3)retune_pics<=retune_pics+1'b1;
+  if(retune_pics==2'd3 || retune_timer==27'd108000000)retune_blank<=0;
+ end
+end
 pace_video_mix mixer(.clk_video(clk_video),.dec_r(dec_r),.dec_g(dec_g),.dec_b(dec_b),.dec_en(dec_en),.dec_vs(dec_vs),.dec_v(dec_v),
- .show_video(video_on_v && live_s[2]),.sync(raster_sync),.sync_field(raster_sync_field),
+ .show_video(video_on_v && live_s[2] && !retune_blank),.sync(raster_sync),.sync_field(raster_sync_field),
  .osd_rgb(image_valid && (osd_key || osd_background) ? image_rgb:frame_rgb),
  .osd_key(!image_valid && (osd_key || (show_still && osd_background))),.osd_de(video_de),.rgb(mixed_rgb),.dbg_en(),.dbg_rgb());
 

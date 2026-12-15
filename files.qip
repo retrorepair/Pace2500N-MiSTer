@@ -22,6 +22,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE rtl/pace_firmware_cpu.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/pace_pal576i.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/pace_boot_monitor.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/pace_keyboard_remote.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/pace_ir_remote.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/pace_guide_peripherals.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/pace_guide_blitter.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/pace_guide_video601.sv
