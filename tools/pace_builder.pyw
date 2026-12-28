@@ -21,7 +21,7 @@ sys.path.insert(0, str(HERE))
 import pace_channels as pc  # noqa: E402
 import pace_playout  # noqa: E402
 
-APP = 'Pace Channel Builder 0.8.1'
+APP = 'Pace Channel Builder 0.8.3'
 STYLES = {'bbc': 'BBC style - continuity, no adverts', 'itv': 'ITV style - terrestrial advert breaks',
           'sky': 'Sky style - satellite advert breaks'}
 # Guide genre pages (TV Guide 2-8). Automatic: Plex films make a movie channel, otherwise the
@@ -31,6 +31,74 @@ GENRES = {'auto': 'Automatic (from Plex)', 'entertainment': 'Entertainment', 'mo
           'specialist': 'Specialist'}
 VIDEO_EXT = '*.mpg *.mpeg *.ts *.mkv *.mp4 *.avi *.m4v *.mov *.webm'
 NO_WINDOW = pc.NO_WINDOW
+
+
+RUN_KEY, RUN_NAME = r'Software\Microsoft\Windows\CurrentVersion\Run', 'Pace Channel Builder'
+
+
+def start_with_windows(enabled):
+    """Register (or remove) this copy of the packaged app in the user's sign-in programs."""
+    import winreg
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+        if enabled:
+            winreg.SetValueEx(key, RUN_NAME, 0, winreg.REG_SZ, f'"{sys.executable}" --startup')
+        else:
+            try:
+                winreg.DeleteValue(key, RUN_NAME)
+            except FileNotFoundError:
+                pass
+
+
+class SingleInstance:
+    """A second launch brings the running window forward instead of starting another server."""
+
+    def __init__(self):
+        import ctypes
+        self.k = ctypes.WinDLL('kernel32', use_last_error=True)
+        self.k.CreateEventW.restype = ctypes.c_void_p
+        self.k.CreateEventW.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_wchar_p)
+        self.k.SetEvent.argtypes = (ctypes.c_void_p,)
+        self.k.WaitForSingleObject.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+        self.event = self.k.CreateEventW(None, 0, 0, 'Local\\PaceChannelBuilder.Show')
+        self.already_running = ctypes.get_last_error() == 183      # ERROR_ALREADY_EXISTS
+
+    def show_running(self):
+        import ctypes
+        ctypes.windll.user32.AllowSetForegroundWindow(-1)
+        self.k.SetEvent(self.event)
+
+    def asked_to_show(self):
+        return self.k.WaitForSingleObject(self.event, 0) == 0
+
+
+def wait_for_sources(lineup_path, settings, stop, log, limit=120):
+    """At sign-in Windows may still be joining the network. Wait for Plex and the programmes'
+    drives, or their channels would be left off air until the next start."""
+    try:
+        sources = [str(p.get('source', '')) for c in pc.read_lineup(lineup_path)['channels']
+                   for p in c.get('programmes') or []]
+    except (OSError, ValueError, KeyError, TypeError):
+        return
+    roots = {Path(s).anchor for s in sources if not pc.remote(s) and Path(s).is_absolute()}
+    url = urllib.parse.urlsplit(settings.get('plex_url') or '')
+    plex = url.hostname if any(s.startswith('plex:') for s in sources) else None
+    deadline, told = time.monotonic() + limit, False
+    while not stop.is_set():
+        missing = sorted(r for r in roots if not os.path.isdir(r))
+        if plex:
+            try:
+                socket.create_connection((plex, url.port or (443 if url.scheme == 'https' else 80)), 3).close()
+            except OSError:
+                missing.append('Plex')
+        if not missing:
+            return
+        if time.monotonic() > deadline:
+            log(f"starting without {', '.join(missing)}")
+            return
+        if not told:
+            log(f"waiting for the network: {', '.join(missing)}")
+            told = True
+        stop.wait(3)
 
 
 def lan_addresses():
@@ -122,9 +190,13 @@ def plex_sign_in(client_id, log, cancelled):
 
 # ---------------------------------------------------------------------- app
 class App(tk.Tk):
-    def __init__(self):
+    def __init__(self, instance=None):
         super().__init__()
+        self.instance = instance
+        self.auto_started = False
         self.title(APP)
+        if pc.FROZEN:
+            self.iconbitmap(default=sys.executable)
         self.geometry('1120x740')
         self.minsize(900, 600)
         try:
@@ -158,14 +230,30 @@ class App(tk.Tk):
         self.tab_interstitials(nb)
         self.tab_schedule(nb)
         self.tab_settings(nb)
-        self.protocol('WM_DELETE_WINDOW', self.quit_app)
+        # The box needs playout running, so the window's X keeps it on the taskbar; Quit ends it.
+        self.protocol('WM_DELETE_WINDOW', self.iconify)
+        self.register_startup()
         last = self.settings.get('last_lineup')
         if last and Path(last).exists():
             self.load(last, startup=True)
         self.after(200, self.pump)
         self.after(1000, self.refresh_now)
         if self.settings.get('autostart', True) and self.lineup_path and '--selftest' not in sys.argv:
+            self.auto_started = True
             self.after(800, self.start_server)
+
+    def register_startup(self):
+        if not pc.FROZEN or '--selftest' in sys.argv:
+            return
+        try:
+            start_with_windows(self.settings.get('start_with_windows', True))
+        except OSError as e:
+            self.log(f'could not change the Windows start-up setting: {e}')
+
+    def bring_forward(self):
+        self.deiconify()
+        self.lift()
+        self.focus_force()
 
     # ------------------------------------------------------------ diagnostics
     def start_diagnostics(self):
@@ -244,6 +332,8 @@ class App(tk.Tk):
 
     def pump(self):
         self.after(150, self.pump)
+        if self.instance and self.instance.asked_to_show():
+            self.bring_forward()
         for _ in range(30):
             try:
                 callback = self.ui_q.get_nowait()
@@ -286,12 +376,15 @@ class App(tk.Tk):
         self.btn_play.pack(side='left')
         self.status_lbl = ttk.Label(top, text='Stopped', style='Head.TLabel', foreground='#a00')
         self.status_lbl.pack(side='left', padx=16)
+        ttk.Button(top, text='Quit', command=self.quit_app).pack(side='right', padx=(6, 0))
         ttk.Button(top, text='Open status page in browser',
                    command=lambda: webbrowser.open(f"http://localhost:{self.settings['port']}/")).pack(side='right')
         addr = ', '.join(f"{a}:{self.settings['port']}" for a in lan_addresses()) or '(unknown)'
         ttk.Label(f, text=f'The MiSTer relay must point at this PC: {addr}   '
                           '(set in /media/fat/linux/pace/relay.ini on the MiSTer).  Nothing is transcoded until the box tunes a channel.',
                   foreground='#555').pack(anchor='w', pady=(8, 4))
+        ttk.Label(f, text='Closing the window keeps playout running on the taskbar. Use Quit to stop it and exit.',
+                  foreground='#555').pack(anchor='w')
         ttk.Label(f, text='On air now', style='Head.TLabel').pack(anchor='w', pady=(8, 2))
         cols = ('no', 'channel', 'now', 'next', 'onair')
         self.now_tv = ttk.Treeview(f, columns=cols, show='headings', height=6)
@@ -324,10 +417,16 @@ class App(tk.Tk):
         stop = self.server_stop = threading.Event()
         self.btn_play.config(state='normal', text='Cancel start')
         self.status_lbl.config(text='Starting...', foreground='#a60')
+        self.title(f'{APP} - starting')
+        at_sign_in = self.auto_started and '--startup' in sys.argv
 
         def run():
             srv = None
             try:
+                if at_sign_in:
+                    wait_for_sources(path, settings, stop, self.log)
+                    if stop.is_set():
+                        return
                 srv = pace_playout.Server(settings['port'], path, settings, log=self.log)
                 srv.timeout = 0.25
                 self.server = srv
@@ -337,6 +436,9 @@ class App(tk.Tk):
                     srv.handle_request()
             except Exception as e:
                 self.log(f'playout failed: {e}')
+                if at_sign_in and not srv:
+                    self.log('trying again in 30 s')
+                    self.ui(lambda: self.after(30000, self.start_server))
             finally:
                 if srv:
                     srv.server_close()
@@ -350,6 +452,7 @@ class App(tk.Tk):
         if not stop.is_set():
             self.btn_play.config(state='normal', text='Stop playout')
             self.status_lbl.config(text='Running', foreground='#060')
+            self.title(f'{APP} - running')
 
     def stop_server(self):
         self.restart_playout = False
@@ -368,6 +471,7 @@ class App(tk.Tk):
             return
         self.btn_play.config(state='normal', text='Start playout')
         self.status_lbl.config(text='Stopped', foreground='#a00')
+        self.title(f'{APP} - stopped')
         self.streaming_lbl.config(text='')
         if self.restart_playout:
             self.restart_playout = False
@@ -1130,6 +1234,9 @@ class App(tk.Tk):
             self.v_paths[key] = v
         self.v_autostart = tk.BooleanVar(value=self.settings.get('autostart', True))
         ttk.Checkbutton(f, text='Start playout when the app opens', variable=self.v_autostart).grid(row=11, column=1, sticky='w', pady=4)
+        self.v_startup = tk.BooleanVar(value=self.settings.get('start_with_windows', True))
+        ttk.Checkbutton(f, text='Start with Windows, minimised on the taskbar', variable=self.v_startup).grid(
+            row=20, column=1, sticky='w', pady=4)
         self.v_text_options = {}
         for row, (key, label) in enumerate((
                 ('teletext', 'Live Teletext pages (V080B or newer core)'),
@@ -1146,9 +1253,9 @@ class App(tk.Tk):
         ttk.Label(f, text='TV stream quality (IPTV and Plex)').grid(row=17, column=0, sticky='w')
         ttk.Combobox(f, textvariable=self.v_quality, values=pc.STREAM_QUALITIES,
                      state='readonly', width=20).grid(row=17, column=1, sticky='w')
-        ttk.Button(f, text='Save settings', command=self.save_settings).grid(row=18, column=1, sticky='w', pady=10)
+        ttk.Button(f, text='Save settings', command=self.save_settings).grid(row=21, column=1, sticky='w', pady=10)
         ttk.Label(f, text=f'Settings are stored in {pc.settings_path()}.',
-                  foreground='#555').grid(row=19, column=0, columnspan=3, sticky='w')
+                  foreground='#555').grid(row=22, column=0, columnspan=3, sticky='w')
         self.show_plex_state()
 
     def browse(self, var, kind):
@@ -1207,7 +1314,8 @@ class App(tk.Tk):
 
     def save_settings(self):
         settings = {**self.settings, **{k: v.get().strip() for k, v in self.v_paths.items()}}
-        settings.update(plex_url=self.v_plex_url.get().strip().rstrip('/'), autostart=bool(self.v_autostart.get()))
+        settings.update(plex_url=self.v_plex_url.get().strip().rstrip('/'), autostart=bool(self.v_autostart.get()),
+                        start_with_windows=bool(self.v_startup.get()))
         settings.update({key: bool(var.get()) for key, var in self.v_text_options.items()})
         settings['stream_quality'] = self.v_quality.get()
         try:
@@ -1228,6 +1336,7 @@ class App(tk.Tk):
             settings['library_cache'] = str(Path(settings['data_root']) / 'roms' / 'library_cache.json')
         pc.save_settings(settings)
         self.settings = pc.load_settings(self.log)
+        self.register_startup()
         self.show_plex_state()
         self.show_music()
         self.refresh_sets()
@@ -1591,4 +1700,14 @@ if __name__ == '__main__':
     if len(sys.argv) == 3 and sys.argv[1] == '--selftest':
         selftest(sys.argv[2])
     else:
-        App().mainloop()
+        only = SingleInstance() if os.name == 'nt' else None
+        if only and only.already_running:
+            only.show_running()
+            sys.exit(0)
+        if only:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('RetroRepair.PaceChannelBuilder')
+        app = App(only)
+        if '--startup' in sys.argv:
+            app.iconify()
+        app.mainloop()

@@ -4,6 +4,20 @@
 Quartus results and HDL regressions. The latest session is directly below; the original
 7 Nov snapshot further down is retained for history only (it predates everything that works).
 
+## 28 Dec 2026 - Channel Builder 0.8.3: installer, taskbar, fast start
+
+- Playout took over 8 minutes to start: the PC's WiFi had joined a congested
+  2.4 GHz channel (20-35% loss). On 5 GHz the same line-up starts in 14-17 s.
+- Startup is now less exposed to a slow network: Plex lookups are batched and
+  retried, episode lengths are remembered, and saved guide/YouTube lists are
+  used at once and refreshed in the background.
+- The app starts with Windows (`--startup`, HKCU Run), waits for Plex and the
+  programme drives, runs once only, and stays on the taskbar when closed.
+- `tools/build_app.bat` builds `dist/PaceChannelBuilder-windows.zip` with the
+  installer (`tools/install_windows.*`); it never touches the installed copy.
+- Tests: `sim/test_plex_startup.py`, `sim/test_iptv_playout.py`. RBF, MGL and
+  relay are unchanged from v0.8.1.
+
 ## 22 Nov 2026 - Simpler installation from MiSTer Scripts
 
 - User requests plain installation instructions with no SSH requirement,

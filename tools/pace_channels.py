@@ -32,7 +32,7 @@ filled with contiguous runs of spots exactly as they were recorded off air.
 Service numbering: channel i (0-based) is SID 1001+i, PMT PID 0x1000+i,
 video PID 0x200+0x10*i, audio PID 0x102+0x10*i, OpenTV listing 3000+i.
 """
-import argparse, hashlib, json, math, os, random, re, subprocess, sys, tempfile, threading, time
+import argparse, hashlib, http.client, json, math, os, random, re, subprocess, sys, tempfile, threading, time
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -202,6 +202,8 @@ class Media:
         self._keys = {}
         self._dirty = set()
         self._plex_items = {}
+        self._plex_unreached = set()
+        self._plex_gone = set()
         self._youtube = {}
 
     def read_cache(self):
@@ -261,6 +263,88 @@ class Media:
         with self.cache_lock:
             self._plex_items[rating_key] = (time.monotonic() + 300, meta)
         return meta
+
+    def prefetch_plex(self, sources, log=print):
+        """Look up many Plex items per request, a few requests at a time. A long line-up asked
+        for one by one takes many minutes to start on a slow or lossy network."""
+        import gzip, urllib.error, urllib.request
+        from concurrent.futures import ThreadPoolExecutor
+        base, token = self.s.get('plex_url'), self.s.get('plex_token')
+        keys = [k for k in dict.fromkeys(s[5:] for s in sources if s.startswith('plex:')) if k.isdecimal()]
+        if not keys or not base or not token:
+            return
+
+        def fetch(batch):
+            req = urllib.request.Request(
+                f"{base.rstrip('/')}/library/metadata/{','.join(batch)}?checkFileAvailability=1",
+                headers={'Accept': 'application/json', 'Accept-Encoding': 'gzip', 'X-Plex-Token': token})
+            for attempt in range(3):
+                try:
+                    with urllib.request.urlopen(req, timeout=15) as response:
+                        body = response.read()
+                        if response.headers.get('Content-Encoding') == 'gzip':
+                            body = gzip.decompress(body)
+                    rows = json.loads(body).get('MediaContainer', {}).get('Metadata', [])
+                    with self.cache_lock:
+                        for meta in rows:
+                            self._plex_items[str(meta['ratingKey'])] = (time.monotonic() + 300, meta)
+                        self._plex_gone.update(set(batch) - {str(meta['ratingKey']) for meta in rows})
+                    for meta in rows:
+                        try:
+                            self.plex_duration(f"plex:{meta['ratingKey']}")      # remember it now
+                        except (OSError, ValueError, TypeError, KeyError):
+                            pass               # reported when its channel is loaded
+                    return len(rows)
+                except urllib.error.HTTPError as e:
+                    if e.code == 404:      # none of these items exist any more
+                        with self.cache_lock:
+                            self._plex_gone.update(batch)
+                        return 0
+                except (OSError, EOFError, ValueError, KeyError, http.client.HTTPException):
+                    pass
+            with self.cache_lock:
+                self._plex_unreached.update(batch)
+            return 0
+
+        started = time.monotonic()
+        log(f'checking {len(keys)} Plex programmes...')
+        with ThreadPoolExecutor(4) as pool:
+            found = sum(pool.map(fetch, [keys[i:i + 25] for i in range(0, len(keys), 25)]))
+        self.save()
+        took = time.monotonic() - started
+        log(f'Plex: {found} of {len(keys)} programmes checked in {took:.0f} s')
+        if took > 15:
+            log("The connection to Plex is slow - check this PC's network (a cable or 5 GHz WiFi is best)")
+
+    def plex_duration(self, source):
+        """Seconds, or None when Plex does not say. The last known length is used only when Plex
+        cannot be reached; an item Plex reports as deleted or inaccessible still raises."""
+        import urllib.error
+        known = self.cache.get(source, {}).get('plex_duration')
+        if not isinstance(known, (int, float)) or not 0 < known < math.inf:
+            known = None
+        if source[5:] in self._plex_gone:
+            raise ValueError('no longer in the Plex library')
+        if known and source[5:] in self._plex_unreached:
+            return known
+        try:
+            part = self.plex_parts(source[5:])[0]
+        except urllib.error.HTTPError as e:
+            if known and e.code >= 500:
+                return known
+            raise
+        except OSError:
+            if known:
+                return known
+            raise
+        if not part.get('duration'):
+            return None
+        duration = float(part['duration']) / 1000
+        if duration != known:
+            with self.cache_lock:
+                self.cache.setdefault(source, {})['plex_duration'] = duration
+                self._dirty.add(source)
+        return duration
 
     def plex_parts(self, rating_key):
         meta = self.plex_metadata(rating_key)
@@ -605,9 +689,9 @@ class Channel:
                 inpoint = float(p.get('inpoint') or 0)
                 duration = p.get('duration')
                 if source.startswith('plex:') and duration is None:
-                    part = media.plex_parts(source[5:])[0]
-                    if part.get('duration'):
-                        duration = float(part['duration']) / 1000 - inpoint
+                    length = media.plex_duration(source)
+                    if length is not None:
+                        duration = length - inpoint
                 dur = float(duration) if duration is not None else media.probe(source)['duration'] - inpoint
                 if not 0 <= inpoint < math.inf or not 2 <= dur < math.inf:
                     raise ValueError('invalid duration or in-point')
@@ -763,6 +847,28 @@ def youtube_feed(url):
     return url
 
 
+_refreshing, _refreshing_lock = set(), threading.Lock()
+_youtube_file_lock = threading.Lock()
+
+
+def in_background(key, fn):
+    """Refresh saved data without holding up the start; one refresh at a time per key."""
+    with _refreshing_lock:
+        if key in _refreshing:
+            return
+        _refreshing.add(key)
+
+    def run():
+        try:
+            fn()
+        except Exception:
+            pass                     # the saved copy stays in use
+        finally:
+            with _refreshing_lock:
+                _refreshing.discard(key)
+    threading.Thread(target=run, daemon=True).start()
+
+
 def youtube_listing(url, settings, log=print, limit=300, force=False):
     """{'title': channel/playlist name, 'videos': [[id, seconds, title], ...] newest first},
     fetched with yt-dlp (a flat listing: one request, no per-video lookups) and kept in
@@ -774,7 +880,10 @@ def youtube_listing(url, settings, log=print, limit=300, force=False):
     except (OSError, ValueError):
         cache = {}
     hit = cache.get(feed) if isinstance(cache, dict) else None
-    if hit and not force and time.time() - hit.get('fetched', 0) < YOUTUBE_REFRESH:
+    if hit and not force:
+        if time.time() - hit.get('fetched', 0) >= YOUTUBE_REFRESH:
+            # start with the saved list; the refreshed one is used at the next start or reload
+            in_background(('youtube', feed), lambda: youtube_listing(url, settings, log, limit, force=True))
         return hit
     out = subprocess.run(creationflags=NO_WINDOW, args=[
         ytdlp_path(settings), '--flat-playlist', '--no-warnings', '--playlist-end', str(int(limit)),
@@ -801,7 +910,12 @@ def youtube_listing(url, settings, log=print, limit=300, force=False):
             videos.append([vid, seconds, title.strip()])
     name = re.sub(r'\s+-\s+Videos$', '', rows[0][0]).strip() if rows[0][0] not in ('NA', '') else ''
     hit = dict(fetched=time.time(), title=name, videos=videos)
-    if isinstance(cache, dict):
+    with _youtube_file_lock:         # several lists may refresh at once
+        try:
+            cache = read_json(path) if path.exists() else {}
+        except (OSError, ValueError):
+            cache = {}
+        cache = cache if isinstance(cache, dict) else {}
         cache[feed] = hit
         write_json(path, cache, indent=1)
     return hit
@@ -929,41 +1043,55 @@ _guide_index_lock = threading.Lock()
 def iptv_guide_index():
     """iptv-org channel id ("TinyPop.uk", "TinyPop.uk@SD") -> (XMLTV url, guide channel id) for
     the channels i.mjh.nz publishes ready-made XMLTV guides for (Plex, Pluto, Samsung TV Plus,
-    Sky Go...). Built from iptv-org's guides.json (~25 MB) once a week and kept as a small file
-    beside the settings; {} if it cannot be fetched (channels then show "Live TV")."""
+    Sky Go...). Built from iptv-org's guides.json once a week and kept as a small file beside
+    the settings. An older file is used at once and refreshed in the background; {} if there
+    is none and it cannot be fetched (channels then show "Live TV")."""
     path = settings_path().with_name('iptv_guides.json')
     with _guide_index_lock:
         if _guide_index['map'] is not None and time.time() - _guide_index['loaded'] < 3600:
             return _guide_index['map']
         index = None
         try:
-            if path.exists() and time.time() - path.stat().st_mtime < 7 * 86400:
-                index = json.loads(path.read_text(encoding='utf-8'))
+            if path.exists():
+                index = read_json(path)
+                if not isinstance(index, dict) or not index:
+                    index = None
+                elif time.time() - path.stat().st_mtime >= 7 * 86400:
+                    in_background('guides', lambda: _guide_index.update(loaded=time.time(),
+                                                                        map=fetch_guide_index(path)))
         except (OSError, ValueError):
             index = None
         if index is None:
             try:
-                import urllib.request
-                req = urllib.request.Request('https://iptv-org.github.io/api/guides.json',
-                                             headers={'User-Agent': 'Pace2500N'})
-                with urllib.request.urlopen(req, timeout=60) as r:
-                    rows = json.loads(r.read(128 << 20))
-                index = {}
-                for e in rows:
-                    if e.get('site') != 'i.mjh.nz' or '#' not in str(e.get('site_id', '')):
-                        continue
-                    where, gid = str(e['site_id']).split('#', 1)
-                    entry = [f'https://i.mjh.nz/{where}.xml.gz', gid]
-                    uk = '/gb' in where.lower() or where.lower().endswith('gb')
-                    for key in (e['channel'], f"{e['channel']}@{e.get('feed') or 'SD'}"):
-                        if key not in index or uk:          # prefer the UK guide of a channel
-                            index[key] = entry
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(json.dumps(index), encoding='utf-8')
+                index = fetch_guide_index(path)
             except Exception:
                 index = {}
         _guide_index.update(loaded=time.time(), map=index)
         return index
+
+
+def fetch_guide_index(path):
+    import gzip, urllib.request
+    req = urllib.request.Request('https://iptv-org.github.io/api/guides.json',
+                                 headers={'User-Agent': 'Pace2500N', 'Accept-Encoding': 'gzip'})
+    with urllib.request.urlopen(req, timeout=60) as r:       # 2.7 MB compressed, 25 MB plain
+        data = r.read(128 << 20)
+    if data[:2] == b'\x1f\x8b':
+        data = gzip.decompress(data)
+    index = {}
+    for e in json.loads(data):
+        if e.get('site') != 'i.mjh.nz' or '#' not in str(e.get('site_id', '')) or not e.get('channel'):
+            continue
+        where, gid = str(e['site_id']).split('#', 1)
+        entry = [f'https://i.mjh.nz/{where}.xml.gz', gid]
+        uk = '/gb' in where.lower() or where.lower().endswith('gb')
+        for key in (e['channel'], f"{e['channel']}@{e.get('feed') or 'SD'}"):
+            if key not in index or uk:          # prefer the UK guide of a channel
+                index[key] = entry
+    if not index:
+        raise ValueError('no guides listed')
+    write_json(path, index, indent=None)
+    return index
 
 
 def iptv_guide(cfg):
@@ -1105,6 +1233,9 @@ def load_lineup(path, settings, log=print, *, cfg=None):
     if cfg is None:
         cfg = read_lineup(path)
     media = Media(settings)
+    media.prefetch_plex([p['source'] for c in cfg['channels'] if not c.get('iptv') and not c.get('youtube')
+                         for p in c.get('programmes') or []
+                         if isinstance(p, dict) and isinstance(p.get('source'), str) and p.get('duration') is None], log)
     chans = []
     for i, c in enumerate(cfg['channels']):
         if c.get('iptv'):
