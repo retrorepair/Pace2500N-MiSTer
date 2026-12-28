@@ -7,15 +7,15 @@ served live from your PC (and optionally your Plex library), transcoded only
 while the box is tuned to them, with period adverts and continuity between
 programmes.
 
-**Latest release — V080B with Channel Builder 0.8.1**, tested on MiSTer on
-13 December 2026. The firmware cold-boots in FPGA from the original flash
+**Latest release — V080B with Channel Builder 0.8.3**, tested on MiSTer on
+28 December 2026. The firmware cold-boots in FPGA from the original flash
 image, with an EEPROM save and live transport stream.
 
-Channel Builder now zooms pillarboxed 4:3 IPTV programmes, lets you choose
-IPTV and Plex quality, and reacquires a stalled channel automatically.
+Channel Builder now has a Windows installer, starts with Windows, stays on the
+taskbar and gets on air much faster with a large Plex line-up.
 The V080B core provides live Teletext, page 888 subtitles and the native Guide.
 
-[Download v0.8.1](https://github.com/retrorepair/Pace2500N-MiSTer/releases/tag/v0.8.1)
+[Download v0.8.3](https://github.com/retrorepair/Pace2500N-MiSTer/releases/tag/v0.8.3)
 for the Windows app, MiSTer relay and installer, V080B bitstream, Live
 launcher and SHA-256 checksums. [Current source and installation guide](https://github.com/retrorepair/Pace2500N-MiSTer/tree/cold-boot). Older v0.7.x packages use their own matching launcher/app and
 [checkpoint-era instructions](https://github.com/retrorepair/Pace2500N-MiSTer/blob/v0.7.7-rc3/README.md).
@@ -49,14 +49,19 @@ existing save. These folder names start at the SD card's root (shown as
 
 ## 2. Set up Channel Builder on your PC
 
-1. Put the extracted **PaceChannelBuilder** folder somewhere permanent, such
-   as `C:\Pace2500N`. Keep everything inside it together.
-2. Run **PaceChannelBuilder.exe**. In **Settings**, choose your original
-   `FLASH_U202.bin` under **Firmware image**. Set **Days of listings** to **7**.
+1. Extract the whole Windows zip and double-click **Install Pace Channel
+   Builder**. It needs no administrator rights, adds Desktop and Start menu
+   shortcuts and opens the app. Windows may warn that the publisher is unknown.
+2. In **Settings**, choose your original `FLASH_U202.bin` under **Firmware
+   image**. Set **Days of listings** to **7**.
 3. If you want to use Plex, click **Sign in with Plex...** in Settings and
    approve it in your browser. **Test connection** checks your libraries.
 4. Allow the app through Windows Firewall if asked. Open the **Playout** tab
    and note the PC address shown there, including `:8250`.
+
+The app starts with Windows, minimised on the taskbar, and starts playout by
+itself. Closing its window keeps it running on the taskbar; use **Quit** on the
+Playout tab to stop it. **Settings → Start with Windows** turns this off.
 
 Keep the PC and app running while you watch. Your video and audio files stay
 on the PC; you do not copy them to the MiSTer.
@@ -151,8 +156,8 @@ parts. Then select the set under that channel's **Adverts / continuity sets**.
 
 ### Keep your setup when upgrading
 
-Close the app, replace its program folder with the new download, then reopen
-it. Settings normally stay in `%APPDATA%\Pace2500N`; line-ups and media stay
+Extract the new Windows zip and run **Install Pace Channel Builder** again. It
+updates the existing copy and reopens it. Settings normally stay in `%APPDATA%\Pace2500N`; line-ups and media stay
 in the **Data folder** selected in Settings. Keep those files when upgrading.
 Optional portable mode uses `data/settings.json` beside the app when an empty
 `portable.flag` file is present. The app log is `%APPDATA%\Pace2500N\app.log`.
